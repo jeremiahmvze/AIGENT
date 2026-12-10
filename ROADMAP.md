@@ -46,6 +46,9 @@ from what's already installed (desktop sign-in, Claude Code tab sessions, local 
 ## Fixed
 - Profiles couldn't reach the local network ("No route to host", no Local Network prompt) because
   cloned binaries shared the original app's UUID. Each profile now gets its own (issue #1).
+- Terminal-pane shells in a profile couldn't reach the LAN: an old Local Network rule, made when the binary was still
+  signed as "Claude", matched the binary by path and silently denied the new identifier. The real binary now lives
+  at its own path (`Claude (AIGENT)`), so after one rebuild macOS asks once and remembers.
 - Profile icons looked framed/grey in Tinted or Clear icon mode: they were built from the already-styled
   icon, which macOS then styled again. They now use the app's original .icns.
 

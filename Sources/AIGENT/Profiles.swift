@@ -269,6 +269,11 @@ func buildProfile(source: URL, name: String, dataDir existingDataDir: URL? = nil
     // Wrapper: rebuild if the real app updated or changes are queued, otherwise start the real app with this profile's data folder.
     // claude-config: optional isolated Claude Code config dir (e.g. one migrated from another tool).
     let macOS = tmp.appendingPathComponent("Contents/MacOS")
+    // Local Network rules made by a prompt are bound to the binary's path *and* signing identifier. Profiles built
+    // before the identifier became the bundle ID left rules (signing ID "Claude") that macOS still matches by path,
+    // then silently denies the mismatch without prompting. A path of our own leaves those rules behind for good.
+    let exec = "\(realExec) (AIGENT)"
+    try fm.moveItem(at: macOS.appendingPathComponent(realExec), to: macOS.appendingPathComponent(exec))
     let script = """
     #!/bin/bash
     here="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -282,7 +287,7 @@ func buildProfile(source: URL, name: String, dataDir existingDataDir: URL? = nil
     fi
     [ -d "$data/claude-config" ] && export CLAUDE_CONFIG_DIR="$data/claude-config"
     # Start the app as its own process (not exec) so macOS tracks its pid; exec breaks NSRunningApplication.
-    "$(dirname "$0")/\(realExec)" --user-data-dir="$data" "$@" </dev/null >/dev/null 2>&1 &
+    "$(dirname "$0")/\(exec)" --user-data-dir="$data" "$@" </dev/null >/dev/null 2>&1 &
     disown
     """
     let wrapper = macOS.appendingPathComponent("ail-launch")
@@ -300,10 +305,10 @@ func buildProfile(source: URL, name: String, dataDir existingDataDir: URL? = nil
     // A stable local certificate keeps Keychain/privacy approvals across rebuilds; ad hoc changes every build.
     let signer = (try? run("/usr/bin/security", ["find-certificate", "-c", signingCert])) != nil ? signingCert : "-"
     try run("/usr/bin/codesign", ["--force", "--deep", "--sign", signer, "--preserve-metadata=entitlements", tmp.path])
-    try patchUUID(macOS.appendingPathComponent(realExec), seed: bundleID)
+    try patchUUID(macOS.appendingPathComponent(exec), seed: bundleID)
     // The real binary must carry the profile's bundle ID: macOS privacy checks (Local Network, Accessibility…)
     // match the running binary's identifier to an app, and silently deny when it doesn't match one.
-    try run("/usr/bin/codesign", ["--force", "--sign", signer, "--identifier", bundleID, "--entitlements", entFile.path, macOS.appendingPathComponent(realExec).path])
+    try run("/usr/bin/codesign", ["--force", "--sign", signer, "--identifier", bundleID, "--entitlements", entFile.path, macOS.appendingPathComponent(exec).path])
     try run("/usr/bin/codesign", ["--force", "--sign", signer, "--entitlements", entFile.path, tmp.path])
 
     if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }

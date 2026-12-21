@@ -294,6 +294,11 @@ func buildProfile(source: URL, name: String, dataDir existingDataDir: URL? = nil
     try script.write(to: wrapper, atomically: true, encoding: .utf8)
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
 
+    // ChatGPT (Codex) profiles: re-enable the Local Work executor, which the vendor code otherwise gates to
+    // its own signed build. No-op on Claude profiles or if an update moves the gate. Must precede signing,
+    // which reseals the framework and Info.plist this edits.
+    patchCodexExecutor(tmp)
+
     // Team-bound entitlements (keychain groups, app groups, push...) only work under the vendor's
     // signature, so keep just the plain com.apple.security.* ones.
     let entData = try run("/usr/bin/codesign", ["-d", "--entitlements", ":-", source.path])
@@ -315,6 +320,117 @@ func buildProfile(source: URL, name: String, dataDir existingDataDir: URL? = nil
     try fm.moveItem(at: tmp, to: dest)
     _ = try? run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", dest.path])
     return dest
+}
+
+private func sha256hex(_ d: Data) -> String {
+    SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined()
+}
+
+/// A re-signed ChatGPT (Codex) profile can't start the Local Work executor: the bundled code gates it to the
+/// vendor's own signed build and otherwise throws "A required entitlement is not present." Flip that one gate
+/// in app.asar so the profile uses the file-based installation id instead, then repair the two integrity layers
+/// Electron checks so the edited bundle still launches — the asar header hash in Info.plist, and the digest of
+/// that integrity dictionary embedded in the framework binary. Signing happens after this and reseals both.
+///
+/// Every step is guarded: on anything that isn't a current Codex build (a Claude profile with no app.asar here,
+/// or a future build whose gate bytes no longer match) it returns having changed nothing, leaving a working
+/// app without the executor rather than a broken one.
+func patchCodexExecutor(_ app: URL) {
+    let contents = app.appendingPathComponent("Contents")
+    let asarURL = contents.appendingPathComponent("Resources/app.asar")
+    guard var asar = try? Data(contentsOf: asarURL), asar.count > 16 else { return }
+
+    func u32(_ o: Int) -> Int { (0..<4).reduce(0) { $0 | Int(asar[o+$1]) << (8*$1) } }
+    // asar is a Chromium pickle: [12..16) = JSON header length, file data starts at 8 + the payload size.
+    let jsonLen = u32(12)
+    guard 16 + jsonLen <= asar.count else { return }
+    let base = 8 + u32(4)
+
+    // The gate reads `if(null==this.keychain || (null==e && "prod"===...)) return <file-based id>`. Forcing the
+    // first test true takes that return, skipping the keychain path. Replacing only the fixed-length prefix of a
+    // longer, unique context keeps every byte offset (JS ignores the padding spaces).
+    let ctx = Data("null==this.keychain||null==e&&\"prod\"".utf8)
+    let lead = "null==this.keychain"
+    let repl = Data(("!0" + String(repeating: " ", count: lead.count - 2)).utf8)
+    guard let hit = asar.range(of: ctx) else { return }
+    if asar.range(of: ctx, in: hit.upperBound..<asar.endIndex) != nil { return }  // not unique → don't guess
+    asar.replaceSubrange(hit.lowerBound..<(hit.lowerBound + lead.count), with: repl)
+
+    // The header records a sha256 of each file plus per-block sha256s, and Electron verifies them when it reads
+    // the file. Recompute them for the one file we changed, in the header JSON string (64-char hex → same length).
+    let headerData = asar.subdata(in: 16..<(16 + jsonLen))
+    guard var header = String(data: headerData, encoding: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any] else { return }
+
+    func findFile(_ node: [String: Any]) -> [String: Any]? {
+        guard let files = node["files"] as? [String: Any] else { return nil }
+        for v in files.values {
+            guard let e = v as? [String: Any] else { continue }
+            if e["files"] != nil { if let r = findFile(e) { return r } }
+            else if let off = (e["offset"] as? String).flatMap(Int.init), let size = e["size"] as? Int,
+                    (base + off) <= hit.lowerBound, hit.lowerBound < base + off + size { return e }
+        }
+        return nil
+    }
+    guard let entry = findFile(json),
+          let off = (entry["offset"] as? String).flatMap(Int.init), let size = entry["size"] as? Int,
+          let integ = entry["integrity"] as? [String: Any],
+          let oldHash = integ["hash"] as? String, let blockSize = integ["blockSize"] as? Int,
+          let oldBlocks = integ["blocks"] as? [String], blockSize > 0 else { return }
+
+    let fileData = asar.subdata(in: (base + off)..<(base + off + size))
+    var newBlocks: [String] = []
+    var k = 0
+    while k < fileData.count { let end = min(k + blockSize, fileData.count); newBlocks.append(sha256hex(fileData.subdata(in: k..<end))); k = end }
+
+    // Replace only where there's exactly one match; bail otherwise so we never rewrite a look-alike hash.
+    func replaceUnique(_ s: inout String, _ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let parts = s.components(separatedBy: a)
+        guard parts.count == 2 else { return false }
+        s = parts.joined(separator: b); return true
+    }
+    guard oldBlocks.count == newBlocks.count else { return }
+    guard replaceUnique(&header, oldHash, sha256hex(fileData)) else { return }
+    for (o, n) in zip(oldBlocks, newBlocks) where !replaceUnique(&header, o, n) { return }
+
+    guard let newHeader = header.data(using: .utf8), newHeader.count == jsonLen else { return }
+    asar.replaceSubrange(16..<(16 + jsonLen), with: newHeader)
+    guard (try? asar.write(to: asarURL)) != nil else { return }
+
+    // Info.plist stores a sha256 of that header, keyed by archive path, under ElectronAsarIntegrity.
+    let plistURL = contents.appendingPathComponent("Info.plist")
+    guard let pl = NSMutableDictionary(contentsOf: plistURL),
+          var integrity = pl["ElectronAsarIntegrity"] as? [String: Any],
+          var appAsar = integrity["Resources/app.asar"] as? [String: Any] else { return }
+    appAsar["hash"] = sha256hex(newHeader)
+    integrity["Resources/app.asar"] = appAsar
+    pl["ElectronAsarIntegrity"] = integrity
+    guard pl.write(to: plistURL, atomically: true) else { return }
+
+    // Newer Electron also embeds a sha256 of the whole integrity dictionary in the framework binary, in a slot
+    // marked by a sentinel: sentinel(32) + used(1) + version(1) + digest(32). If a build enabled it (used=1),
+    // the digest has to match or the app aborts at launch. Recompute it over the keys in sorted order.
+    var hasher = SHA256()
+    for key in integrity.keys.sorted() {
+        guard let fi = integrity[key] as? [String: Any],
+              let alg = fi["algorithm"] as? String, let h = fi["hash"] as? String else { continue }
+        hasher.update(data: Data(key.utf8)); hasher.update(data: Data(alg.utf8)); hasher.update(data: Data(h.utf8))
+    }
+    let digest = Data(hasher.finalize())
+
+    let versions = contents.appendingPathComponent("Frameworks/Codex Framework.framework/Versions")
+    guard let dirs = try? fm.contentsOfDirectory(at: versions, includingPropertiesForKeys: nil) else { return }
+    let sentinel = Data("AGbevlPCksUGKNL8TSn7wGmJEuJsXb2A".utf8)
+    for dir in dirs {
+        let fwBin = dir.appendingPathComponent("Codex Framework")
+        guard let res = try? FileManager.default.attributesOfItem(atPath: fwBin.path), res[.type] as? FileAttributeType == .typeRegular,
+              var fw = try? Data(contentsOf: fwBin), let s = fw.range(of: sentinel) else { continue }
+        let used = s.upperBound
+        guard used + 34 <= fw.count, fw[used] == 1 else { continue }  // used=0: build fails open, nothing to do
+        fw.replaceSubrange((used + 2)..<(used + 34), with: digest)
+        try? fw.write(to: fwBin)
+    }
 }
 
 /// Rebuild with the same data folder (and, unless given, the same look). A new name means a new bundle:
